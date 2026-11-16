@@ -19,4 +19,4 @@ Sistema de **Retrieval-Augmented Generation (RAG)** desenvolvido para consulta a
 
 Clique no botao abaixo para abrir e executar o pipeline diretamente no Google Colab:
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](COLE_AQUI_O_LINK_DO_SEU_COLAB)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/150-qM9bCj0LTRX3QtH6_PtTR0oNdaa_C?usp=sharing)
