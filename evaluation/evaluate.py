@@ -13,6 +13,7 @@ import json
 import os
 import platform
 import re
+import resource
 import statistics
 import sys
 import time
@@ -34,10 +35,54 @@ def extract_rule_label(document: str) -> str | None:
     return match.group(1) if match else None
 
 
-def load_pipeline_from_notebook(notebook_path: Path) -> tuple[dict[str, Any], float]:
+def read_process_memory_mb() -> dict[str, float | None]:
+    """Read current RSS and peak RSS (VmHWM) in MiB for this process."""
+    rss_kb: int | None = None
+    hwm_kb: int | None = None
+    status_path = Path("/proc/self/status")
+    if status_path.exists():
+        for line in status_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split(":", 1)[1].strip().split()
+                if parts:
+                    rss_kb = int(parts[0])
+            elif line.startswith("VmHWM:"):
+                parts = line.split(":", 1)[1].strip().split()
+                if parts:
+                    hwm_kb = int(parts[0])
+
+    peak_rss_mb: float | None
+    if hwm_kb is not None:
+        peak_rss_mb = round(hwm_kb / 1024.0, 2)
+    else:
+        ru_maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        peak_rss_mb = round(ru_maxrss / 1024.0, 2) if ru_maxrss else None
+
+    return {
+        "rss_mb": round(rss_kb / 1024.0, 2) if rss_kb is not None else None,
+        "peak_rss_mb": peak_rss_mb,
+    }
+
+
+def read_total_ram_mb() -> float | None:
+    """Read total system RAM (MemTotal) in MiB from /proc/meminfo."""
+    meminfo_path = Path("/proc/meminfo")
+    if meminfo_path.exists():
+        for line in meminfo_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split(":", 1)[1].strip().split()
+                if parts:
+                    return round(int(parts[0]) / 1024.0, 2)
+    return None
+
+
+def load_pipeline_from_notebook(
+    notebook_path: Path,
+) -> tuple[dict[str, Any], float, float]:
     """Execute the pipeline definition cells from rag_pipeline.ipynb."""
     notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
     namespace: dict[str, Any] = {}
+    generator_load_time_s = 0.0
 
     t0 = time.perf_counter()
     for idx, cell in enumerate(notebook.get("cells", [])):
@@ -47,7 +92,11 @@ def load_pipeline_from_notebook(notebook_path: Path) -> tuple[dict[str, Any], fl
         if not any(marker in source for marker in PIPELINE_CELL_MARKERS):
             continue
         compiled = compile(source, f"{notebook_path.name}#cell_{idx}", "exec")
+        is_generator_cell = "def generate_rag_response(" in source
+        cell_t0 = time.perf_counter() if is_generator_cell else 0.0
         exec(compiled, namespace)
+        if is_generator_cell:
+            generator_load_time_s += time.perf_counter() - cell_t0
     load_time_s = time.perf_counter() - t0
 
     required_symbols = ("knowledge_base", "retrieve_context", "generate_rag_response")
@@ -57,7 +106,7 @@ def load_pipeline_from_notebook(notebook_path: Path) -> tuple[dict[str, Any], fl
             f"Pipeline symbols not found in {notebook_path}: {', '.join(missing)}"
         )
 
-    return namespace, load_time_s
+    return namespace, load_time_s, generator_load_time_s
 
 
 def collect_environment_info(namespace: dict[str, Any]) -> dict[str, Any]:
@@ -69,6 +118,14 @@ def collect_environment_info(namespace: dict[str, Any]) -> dict[str, Any]:
 
     generator = namespace.get("generator")
     generator_device = str(getattr(generator, "device", "unknown"))
+    generator_obj = getattr(generator, "model", None)
+    generator_model = str(getattr(generator_obj, "name_or_path", "unknown"))
+    generator_dtype = str(getattr(generator_obj, "dtype", "unknown"))
+    generator_num_parameters = (
+        int(sum(p.numel() for p in generator_obj.parameters()))
+        if generator_obj is not None
+        else None
+    )
 
     cpu_model = platform.processor() or "unknown"
     cpuinfo = Path("/proc/cpuinfo")
@@ -84,8 +141,12 @@ def collect_environment_info(namespace: dict[str, Any]) -> dict[str, Any]:
         "python": platform.python_version(),
         "cpu_model": cpu_model,
         "cpu_count": os.cpu_count(),
+        "ram_total_mb": read_total_ram_mb(),
         "cuda_available": torch.cuda.is_available(),
         "generator_device": generator_device,
+        "generator_model": generator_model,
+        "generator_dtype": generator_dtype,
+        "generator_num_parameters": generator_num_parameters,
         "packages": {
             "torch": torch.__version__,
             "transformers": transformers.__version__,
@@ -103,8 +164,14 @@ def run_evaluation(
 ) -> dict[str, Any]:
     """Run all test questions against the notebook pipeline and persist raw results."""
     print(f"Carregando pipeline atual de {notebook_path}...")
-    namespace, load_time_s = load_pipeline_from_notebook(notebook_path)
-    print(f"Pipeline inicializado em {load_time_s:.2f}s.\n")
+    namespace, load_time_s, generator_load_time_s = load_pipeline_from_notebook(
+        notebook_path
+    )
+    mem_after_load = read_process_memory_mb()
+    print(
+        f"Pipeline inicializado em {load_time_s:.2f}s "
+        f"(gerador: {generator_load_time_s:.2f}s, RSS: {mem_after_load['rss_mb']} MiB).\n"
+    )
 
     # Instrument retrieve_context non-invasively to split retrieval vs generation time
     original_retrieve = namespace["retrieve_context"]
@@ -175,6 +242,7 @@ def run_evaluation(
         print(f"    Pergunta: {query}")
         print(f"    Resposta: {record['answer']}\n")
 
+    mem_after_eval = read_process_memory_mb()
     total_times = [r["total_time_s"] for r in results]
     retrieval_times = [r["retrieval_time_s"] for r in results]
     generation_times = [r["generation_time_s"] for r in results]
@@ -200,6 +268,10 @@ def run_evaluation(
         if in_scope
         else None,
         "model_load_and_index_time_s": round(load_time_s, 4),
+        "generator_load_time_s": round(generator_load_time_s, 4),
+        "rss_after_load_mb": mem_after_load["rss_mb"],
+        "rss_after_eval_mb": mem_after_eval["rss_mb"],
+        "peak_rss_mb": mem_after_eval["peak_rss_mb"],
         "avg_response_time_s": round(statistics.mean(total_times), 4),
         "median_response_time_s": round(statistics.median(total_times), 4),
         "min_response_time_s": round(min(total_times), 4),
@@ -214,8 +286,9 @@ def run_evaluation(
         else None,
     }
 
+    env_info = collect_environment_info(namespace)
     payload = {
-        "environment": collect_environment_info(namespace),
+        "environment": env_info,
         "knowledge_base_size": len(namespace["knowledge_base"]),
         "summary": summary,
         "results": results,
@@ -228,6 +301,18 @@ def run_evaluation(
     )
 
     print("=== Resumo da Execução ===")
+    print(
+        f"Modelo gerador: {env_info['generator_model']} "
+        f"(dtype={env_info['generator_dtype']}, device={env_info['generator_device']})"
+    )
+    print(
+        f"Carregamento total + índice FAISS: {summary['model_load_and_index_time_s']:.3f}s "
+        f"(gerador: {summary['generator_load_time_s']:.3f}s)"
+    )
+    print(
+        f"Memória RSS após carga: {summary['rss_after_load_mb']} MiB | "
+        f"Pico RSS (VmHWM): {summary['peak_rss_mb']} MiB"
+    )
     print(f"Total de perguntas: {summary['total_questions']}")
     print(f"Limiar L2 efetivo: {summary['l2_threshold']}")
     print(
