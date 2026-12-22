@@ -99,6 +99,7 @@ def run_evaluation(
     notebook_path: Path,
     questions_path: Path,
     output_path: Path,
+    threshold: float | None = None,
 ) -> dict[str, Any]:
     """Run all test questions against the notebook pipeline and persist raw results."""
     print(f"Carregando pipeline atual de {notebook_path}...")
@@ -120,6 +121,9 @@ def run_evaluation(
 
     questions = json.loads(questions_path.read_text(encoding="utf-8"))
     results: list[dict[str, Any]] = []
+    effective_threshold: float | None = (
+        threshold if threshold is not None else namespace.get("L2_DISTANCE_THRESHOLD")
+    )
 
     for item in questions:
         qid = item["id"]
@@ -129,7 +133,10 @@ def run_evaluation(
 
         last_retrieval_time["seconds"] = 0.0
         t_start = time.perf_counter()
-        response = generate_rag_response(query)
+        if threshold is not None:
+            response = generate_rag_response(query, max_l2_distance=threshold)
+        else:
+            response = generate_rag_response(query)
         total_time_s = time.perf_counter() - t_start
 
         retrieval_time_s = last_retrieval_time["seconds"]
@@ -138,6 +145,9 @@ def run_evaluation(
         retrieval_hit = (
             (retrieved_rule == expected_rule) if expected_rule is not None else None
         )
+        abstained = bool(response.get("abstained", False))
+        if "l2_threshold" in response:
+            effective_threshold = response["l2_threshold"]
 
         record = {
             "id": qid,
@@ -147,6 +157,7 @@ def run_evaluation(
             "retrieved_rule": retrieved_rule,
             "retrieval_hit": retrieval_hit,
             "l2_distance": round(float(response["l2_distance"]), 4),
+            "abstained": abstained,
             "context": response["context"],
             "answer": response["answer"].strip(),
             "retrieval_time_s": round(retrieval_time_s, 4),
@@ -158,7 +169,8 @@ def run_evaluation(
         print(
             f"[{qid}] ({category}) total={record['total_time_s']:.3f}s "
             f"(ret={record['retrieval_time_s']:.3f}s, gen={record['generation_time_s']:.3f}s) "
-            f"| esperado={expected_rule} | recuperado={retrieved_rule} (L2={record['l2_distance']:.4f})"
+            f"| esperado={expected_rule} | recuperado={retrieved_rule} (L2={record['l2_distance']:.4f}) "
+            f"| abstained={abstained}"
         )
         print(f"    Pergunta: {query}")
         print(f"    Resposta: {record['answer']}\n")
@@ -168,12 +180,21 @@ def run_evaluation(
     generation_times = [r["generation_time_s"] for r in results]
 
     in_scope = [r for r in results if r["expected_rule"] is not None]
+    out_of_scope = [r for r in results if r["expected_rule"] is None]
     retrieval_hits = sum(1 for r in in_scope if r["retrieval_hit"])
+
+    llm_times = [r["total_time_s"] for r in results if not r["abstained"]]
+    abstained_times = [r["total_time_s"] for r in results if r["abstained"]]
 
     summary = {
         "total_questions": len(results),
         "in_scope_questions": len(in_scope),
-        "out_of_scope_questions": len(results) - len(in_scope),
+        "out_of_scope_questions": len(out_of_scope),
+        "l2_threshold": effective_threshold,
+        "abstentions_total": sum(1 for r in results if r["abstained"]),
+        "abstentions_in_scope": sum(1 for r in in_scope if r["abstained"]),
+        "abstentions_out_of_scope": sum(1 for r in out_of_scope if r["abstained"]),
+        "llm_calls": len(llm_times),
         "retrieval_hits_top1": retrieval_hits,
         "retrieval_hit_rate_top1": round(retrieval_hits / len(in_scope), 4)
         if in_scope
@@ -185,6 +206,12 @@ def run_evaluation(
         "max_response_time_s": round(max(total_times), 4),
         "avg_retrieval_time_s": round(statistics.mean(retrieval_times), 4),
         "avg_generation_time_s": round(statistics.mean(generation_times), 4),
+        "avg_response_time_llm_s": round(statistics.mean(llm_times), 4)
+        if llm_times
+        else None,
+        "avg_response_time_abstained_s": round(statistics.mean(abstained_times), 4)
+        if abstained_times
+        else None,
     }
 
     payload = {
@@ -202,6 +229,12 @@ def run_evaluation(
 
     print("=== Resumo da Execução ===")
     print(f"Total de perguntas: {summary['total_questions']}")
+    print(f"Limiar L2 efetivo: {summary['l2_threshold']}")
+    print(
+        f"Abstenções (L2 > limiar): {summary['abstentions_total']}/{summary['total_questions']} "
+        f"(na base: {summary['abstentions_in_scope']}/{summary['in_scope_questions']}, "
+        f"fora da base: {summary['abstentions_out_of_scope']}/{summary['out_of_scope_questions']})"
+    )
     print(
         f"Acerto de recuperação (Top-1, perguntas na base): "
         f"{retrieval_hits}/{len(in_scope)} ({summary['retrieval_hit_rate_top1'] * 100:.1f}%)"
@@ -216,6 +249,16 @@ def run_evaluation(
         f"  - Recuperação média (FAISS): {summary['avg_retrieval_time_s']:.4f}s\n"
         f"  - Geração média (LLM):       {summary['avg_generation_time_s']:.3f}s"
     )
+    if summary["avg_response_time_llm_s"] is not None:
+        print(
+            f"  - Média chamadas ao LLM ({summary['llm_calls']}): "
+            f"{summary['avg_response_time_llm_s']:.3f}s"
+        )
+    if summary["avg_response_time_abstained_s"] is not None:
+        print(
+            f"  - Média abstenções ({summary['abstentions_total']}): "
+            f"{summary['avg_response_time_abstained_s']:.4f}s"
+        )
     print(f"Resultados brutos salvos em: {output_path}")
 
     return payload
@@ -244,9 +287,20 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=repo_root / "evaluation" / "raw_results.json",
         help="Caminho para salvar os resultados brutos em JSON.",
     )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="Limiar máximo de distância L2 (usa o padrão do notebook se omitido).",
+    )
     return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
     args = parse_args(sys.argv[1:])
-    run_evaluation(args.notebook, args.questions, args.output)
+    run_evaluation(
+        args.notebook,
+        args.questions,
+        args.output,
+        threshold=args.threshold,
+    )
