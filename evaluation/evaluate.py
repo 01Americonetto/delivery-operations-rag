@@ -1,0 +1,252 @@
+"""Reproducible evaluation runner for the current delivery-operations-rag pipeline.
+
+Loads and executes the exact pipeline definitions from ``rag_pipeline.ipynb``
+(without modifying the notebook), runs the test questions defined in
+``evaluation/test_questions.json``, measures retrieval and end-to-end latency,
+and writes full auditable results to ``evaluation/raw_results.json``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import statistics
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+PIPELINE_CELL_MARKERS = (
+    "knowledge_base =",
+    "IndexFlatL2",
+    "def retrieve_context(",
+    "def generate_rag_response(",
+)
+
+
+def extract_rule_label(document: str) -> str | None:
+    """Return the 'Regra N' prefix from a knowledge base document, if present."""
+    match = re.match(r"^(Regra\s+\d+):", document.strip())
+    return match.group(1) if match else None
+
+
+def load_pipeline_from_notebook(notebook_path: Path) -> tuple[dict[str, Any], float]:
+    """Execute the pipeline definition cells from rag_pipeline.ipynb."""
+    notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+    namespace: dict[str, Any] = {}
+
+    t0 = time.perf_counter()
+    for idx, cell in enumerate(notebook.get("cells", [])):
+        if cell.get("cell_type") != "code":
+            continue
+        source = "".join(cell.get("source", []))
+        if not any(marker in source for marker in PIPELINE_CELL_MARKERS):
+            continue
+        compiled = compile(source, f"{notebook_path.name}#cell_{idx}", "exec")
+        exec(compiled, namespace)
+    load_time_s = time.perf_counter() - t0
+
+    required_symbols = ("knowledge_base", "retrieve_context", "generate_rag_response")
+    missing = [name for name in required_symbols if name not in namespace]
+    if missing:
+        raise RuntimeError(
+            f"Pipeline symbols not found in {notebook_path}: {', '.join(missing)}"
+        )
+
+    return namespace, load_time_s
+
+
+def collect_environment_info(namespace: dict[str, Any]) -> dict[str, Any]:
+    """Capture hardware and software versions for reproducibility."""
+    import faiss
+    import sentence_transformers
+    import torch
+    import transformers
+
+    generator = namespace.get("generator")
+    generator_device = str(getattr(generator, "device", "unknown"))
+
+    cpu_model = platform.processor() or "unknown"
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.exists():
+        for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.lower().startswith("model name"):
+                cpu_model = line.split(":", 1)[1].strip()
+                break
+
+    return {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "os": platform.platform(),
+        "python": platform.python_version(),
+        "cpu_model": cpu_model,
+        "cpu_count": os.cpu_count(),
+        "cuda_available": torch.cuda.is_available(),
+        "generator_device": generator_device,
+        "packages": {
+            "torch": torch.__version__,
+            "transformers": transformers.__version__,
+            "sentence_transformers": sentence_transformers.__version__,
+            "faiss": getattr(faiss, "__version__", "unknown"),
+        },
+    }
+
+
+def run_evaluation(
+    notebook_path: Path,
+    questions_path: Path,
+    output_path: Path,
+) -> dict[str, Any]:
+    """Run all test questions against the notebook pipeline and persist raw results."""
+    print(f"Carregando pipeline atual de {notebook_path}...")
+    namespace, load_time_s = load_pipeline_from_notebook(notebook_path)
+    print(f"Pipeline inicializado em {load_time_s:.2f}s.\n")
+
+    # Instrument retrieve_context non-invasively to split retrieval vs generation time
+    original_retrieve = namespace["retrieve_context"]
+    last_retrieval_time: dict[str, float] = {"seconds": 0.0}
+
+    def timed_retrieve_context(query: str, top_k: int = 1) -> list[dict[str, Any]]:
+        t_start = time.perf_counter()
+        res = original_retrieve(query, top_k=top_k)
+        last_retrieval_time["seconds"] = time.perf_counter() - t_start
+        return res
+
+    namespace["retrieve_context"] = timed_retrieve_context
+    generate_rag_response = namespace["generate_rag_response"]
+
+    questions = json.loads(questions_path.read_text(encoding="utf-8"))
+    results: list[dict[str, Any]] = []
+
+    for item in questions:
+        qid = item["id"]
+        query = item["query"]
+        expected_rule = item.get("expected_rule")
+        category = item.get("category", "geral")
+
+        last_retrieval_time["seconds"] = 0.0
+        t_start = time.perf_counter()
+        response = generate_rag_response(query)
+        total_time_s = time.perf_counter() - t_start
+
+        retrieval_time_s = last_retrieval_time["seconds"]
+        generation_time_s = max(0.0, total_time_s - retrieval_time_s)
+        retrieved_rule = extract_rule_label(response["context"])
+        retrieval_hit = (
+            (retrieved_rule == expected_rule) if expected_rule is not None else None
+        )
+
+        record = {
+            "id": qid,
+            "category": category,
+            "query": query,
+            "expected_rule": expected_rule,
+            "retrieved_rule": retrieved_rule,
+            "retrieval_hit": retrieval_hit,
+            "l2_distance": round(float(response["l2_distance"]), 4),
+            "context": response["context"],
+            "answer": response["answer"].strip(),
+            "retrieval_time_s": round(retrieval_time_s, 4),
+            "generation_time_s": round(generation_time_s, 4),
+            "total_time_s": round(total_time_s, 4),
+        }
+        results.append(record)
+
+        print(
+            f"[{qid}] ({category}) total={record['total_time_s']:.3f}s "
+            f"(ret={record['retrieval_time_s']:.3f}s, gen={record['generation_time_s']:.3f}s) "
+            f"| esperado={expected_rule} | recuperado={retrieved_rule} (L2={record['l2_distance']:.4f})"
+        )
+        print(f"    Pergunta: {query}")
+        print(f"    Resposta: {record['answer']}\n")
+
+    total_times = [r["total_time_s"] for r in results]
+    retrieval_times = [r["retrieval_time_s"] for r in results]
+    generation_times = [r["generation_time_s"] for r in results]
+
+    in_scope = [r for r in results if r["expected_rule"] is not None]
+    retrieval_hits = sum(1 for r in in_scope if r["retrieval_hit"])
+
+    summary = {
+        "total_questions": len(results),
+        "in_scope_questions": len(in_scope),
+        "out_of_scope_questions": len(results) - len(in_scope),
+        "retrieval_hits_top1": retrieval_hits,
+        "retrieval_hit_rate_top1": round(retrieval_hits / len(in_scope), 4)
+        if in_scope
+        else None,
+        "model_load_and_index_time_s": round(load_time_s, 4),
+        "avg_response_time_s": round(statistics.mean(total_times), 4),
+        "median_response_time_s": round(statistics.median(total_times), 4),
+        "min_response_time_s": round(min(total_times), 4),
+        "max_response_time_s": round(max(total_times), 4),
+        "avg_retrieval_time_s": round(statistics.mean(retrieval_times), 4),
+        "avg_generation_time_s": round(statistics.mean(generation_times), 4),
+    }
+
+    payload = {
+        "environment": collect_environment_info(namespace),
+        "knowledge_base_size": len(namespace["knowledge_base"]),
+        "summary": summary,
+        "results": results,
+    }
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    print("=== Resumo da Execução ===")
+    print(f"Total de perguntas: {summary['total_questions']}")
+    print(
+        f"Acerto de recuperação (Top-1, perguntas na base): "
+        f"{retrieval_hits}/{len(in_scope)} ({summary['retrieval_hit_rate_top1'] * 100:.1f}%)"
+    )
+    print(
+        f"Tempo médio de resposta: {summary['avg_response_time_s']:.3f}s "
+        f"(mediana: {summary['median_response_time_s']:.3f}s, "
+        f"min: {summary['min_response_time_s']:.3f}s, "
+        f"max: {summary['max_response_time_s']:.3f}s)"
+    )
+    print(
+        f"  - Recuperação média (FAISS): {summary['avg_retrieval_time_s']:.4f}s\n"
+        f"  - Geração média (LLM):       {summary['avg_generation_time_s']:.3f}s"
+    )
+    print(f"Resultados brutos salvos em: {output_path}")
+
+    return payload
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    repo_root = Path(__file__).resolve().parent.parent
+    parser = argparse.ArgumentParser(
+        description="Avaliação reproduzível do pipeline atual em rag_pipeline.ipynb."
+    )
+    parser.add_argument(
+        "--notebook",
+        type=Path,
+        default=repo_root / "rag_pipeline.ipynb",
+        help="Caminho para o notebook do pipeline RAG.",
+    )
+    parser.add_argument(
+        "--questions",
+        type=Path,
+        default=repo_root / "evaluation" / "test_questions.json",
+        help="Caminho para o JSON de perguntas de teste.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=repo_root / "evaluation" / "raw_results.json",
+        help="Caminho para salvar os resultados brutos em JSON.",
+    )
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    args = parse_args(sys.argv[1:])
+    run_evaluation(args.notebook, args.questions, args.output)

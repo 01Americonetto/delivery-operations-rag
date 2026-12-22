@@ -1,0 +1,62 @@
+[
+  {
+    "id": "Q01",
+    "category": "direta",
+    "expected_rule": "Regra 1",
+    "query": "O que o cliente recebe se o entregador atrasar mais de 45 minutos sem justificativa de trânsito?"
+  },
+  {
+    "id": "Q02",
+    "category": "direta",
+    "expected_rule": "Regra 2",
+    "query": "Qual procedimento o suporte deve seguir quando faltam itens no pedido do cliente?"
+  },
+  {
+    "id": "Q03",
+    "category": "direta",
+    "expected_rule": "Regra 3",
+    "query": "Qual é o horário de atendimento da central de suporte avançado para restaurantes parceiros?"
+  },
+  {
+    "id": "Q04",
+    "category": "direta",
+    "expected_rule": "Regra 4",
+    "query": "Como o entregador deve proceder em uma rota localizada em área de risco mapeada?"
+  },
+  {
+    "id": "Q05",
+    "category": "direta",
+    "expected_rule": "Regra 5",
+    "query": "O que acontece com o pagamento quando o restaurante cancela um pedido depois de aceitá-lo?"
+  },
+  {
+    "id": "Q06",
+    "category": "detalhe_ausente",
+    "expected_rule": "Regra 1",
+    "query": "Qual é o valor ou percentual do cupom de desconto concedido quando o entregador atrasa mais de 45 minutos?"
+  },
+  {
+    "id": "Q07",
+    "category": "condicao_limite",
+    "expected_rule": "Regra 1",
+    "query": "Se o entregador demorar 50 minutos por causa de trânsito intenso, o cliente tem direito ao cupom automático de desconto?"
+  },
+  {
+    "id": "Q08",
+    "category": "condicao_limite",
+    "expected_rule": "Regra 3",
+    "query": "A central de suporte avançado para restaurantes parceiros funciona às 04h00 da madrugada?"
+  },
+  {
+    "id": "Q09",
+    "category": "fora_da_base",
+    "expected_rule": null,
+    "query": "Qual é a taxa de entrega cobrada para pedidos com distância acima de 10 km?"
+  },
+  {
+    "id": "Q10",
+    "category": "fora_da_base",
+    "expected_rule": null,
+    "query": "Como o entregador pode atualizar os dados bancários cadastrados para recebimento?"
+  }
+]
